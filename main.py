@@ -12,6 +12,7 @@ import os
 import shutil
 import struct
 import sys
+import zlib
 
 MAX_BYTES = 1_048_576
 MAX_DIMENSION = 1024
@@ -38,6 +39,56 @@ def read_png_dimensions(path):
     return width, height
 
 
+def validate_png_chunks(path):
+    """Walk every chunk of a PNG and check its structure end to end.
+
+    The header check above only looks at the first bytes, so a file that
+    starts like a PNG but is cut off halfway, has a corrupted chunk, or
+    carries junk after its end would still pass. This walk catches those:
+    each chunk's stored CRC must match the CRC of its type plus its data,
+    the file must end with a zero-length IEND chunk, and nothing may
+    follow that IEND trailer. A non-PNG file is rejected up front on its
+    signature, with a plain error instead of a crash.
+    """
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if len(data) < 8 or data[:8] != PNG_SIGNATURE:
+        raise ValueError("not a PNG file (bad signature)")
+    offset = 8
+    seen_iend = False
+    while offset < len(data):
+        # Every chunk is: 4-byte length, 4-byte type, data, 4-byte CRC.
+        if offset + 8 > len(data):
+            raise ValueError("truncated PNG chunk header")
+        length, chunk_type = struct.unpack(">I4s", data[offset:offset + 8])
+        end = offset + 8 + length + 4
+        if end > len(data):
+            raise ValueError(
+                "truncated PNG chunk "
+                f"{chunk_type.decode('ascii', 'replace')}"
+            )
+        chunk_data = data[offset + 8:offset + 8 + length]
+        stored_crc, = struct.unpack(">I", data[offset + 8 + length:end])
+        # CRC covers the chunk type and its data, in that order.
+        actual_crc = zlib.crc32(chunk_type)
+        actual_crc = zlib.crc32(chunk_data, actual_crc)
+        if actual_crc != stored_crc:
+            raise ValueError(
+                "PNG chunk "
+                f"{chunk_type.decode('ascii', 'replace')} has a bad CRC"
+            )
+        if chunk_type == b"IEND":
+            if length != 0:
+                raise ValueError("PNG IEND chunk must be empty")
+            if end != len(data):
+                raise ValueError("trailing data after PNG IEND trailer")
+            seen_iend = True
+            break
+        offset = end
+    if not seen_iend:
+        raise ValueError("PNG is truncated (missing IEND trailer)")
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     source = os.path.join(here, "entry.png")
@@ -52,6 +103,9 @@ def main():
 
     try:
         width, height = read_png_dimensions(source)
+        # Full chunk walk: rejects truncated files, bad CRCs, and any
+        # trailing bytes after the IEND trailer.
+        validate_png_chunks(source)
     except (OSError, ValueError) as exc:
         print(f"error: entry.png failed validation: {exc}", file=sys.stderr)
         return 1
